@@ -1,6 +1,8 @@
 """Single-process queue for the Streamlit application."""
 import json
+import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +11,9 @@ from uuid import uuid4
 
 from data_loader import load_data
 from processing import run_task
+
+
+logger = logging.getLogger(__name__)
 
 
 def now():
@@ -37,6 +42,36 @@ def blob_container():
 def upload(container, key, path):
     with path.open("rb") as file:
         container.upload_blob(key, file, overwrite=True)
+
+
+def job_prefix(folder):
+    return f"jobs/{folder.parent.name}/{folder.name}"
+
+
+def archived_jobs(root):
+    if not os.getenv("AZURE_STORAGE_ACCOUNT"):
+        return
+    container = blob_container()
+    prefix = f"jobs/{root.name}/"
+    for blob in container.list_blobs(name_starts_with=prefix):
+        if not blob.name.startswith(prefix):
+            continue
+        relative = blob.name[len(prefix):]
+        if not re.fullmatch(r"[0-9a-f]{32}/status\.json", relative):
+            continue
+        job_id = relative.split("/")[0]
+        if (root / job_id / "status.json").is_file():
+            continue
+        job = json.loads(container.download_blob(blob.name).readall())
+        if job["id"] == job_id and job["status"] in ("Completed", "Failed"):
+            yield job
+
+
+def read_result(folder, name):
+    path = folder / name
+    if path.is_file() or not os.getenv("AZURE_STORAGE_ACCOUNT"):
+        return path.read_bytes()
+    return blob_container().download_blob(f"{job_prefix(folder)}/{name}").readall()
 
 
 def store_source(source, folder):
@@ -77,16 +112,25 @@ def read_source(spark, location, multiline, staging):
 
 def save(folder, job):
     temp = folder / "status.tmp"
-    temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-    # Windows may briefly lock the old status file while the UI reads it.
-    for attempt in range(10):
+    try:
+        temp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        # Windows may briefly lock the old status file while the UI reads it.
+        for attempt in range(10):
+            try:
+                temp.replace(folder / "status.json")
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                sleep(0.05)
+    except Exception:
+        logger.exception("Could not save %s status for job %s", job["status"], folder.name)
+        raise
+    if os.getenv("AZURE_STORAGE_ACCOUNT") and job["status"] in ("Completed", "Failed"):
         try:
-            temp.replace(folder / "status.json")
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            sleep(0.05)
+            upload(blob_container(), f"{job_prefix(folder)}/status.json", folder / "status.json")
+        except Exception:
+            logger.exception("Could not archive status for job %s", folder.name)
 
 
 def submit(pool, spark, root, name, location, task, options):
@@ -95,7 +139,12 @@ def submit(pool, spark, root, name, location, task, options):
     job = dict(id=folder.name, pid=os.getpid(), dataset=name, task=task, options=options,
                status="Queued", submitted=now())
     save(folder, job)
-    pool.submit(execute, spark, folder, location, job)
+    try:
+        pool.submit(execute, spark, folder, location, job)
+    except Exception:
+        job.update(status="Failed", finished=now(),
+                   error="Could not submit the job to the executor. Try submitting it again.")
+        save(folder, job)
     return folder
 
 
@@ -109,16 +158,17 @@ def execute(spark, folder, location, job):
             result = run_task(data, job["task"], job["options"], folder)
         output = folder / "results.json"
         output.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+        rows = folder / "rows.csv.gz"
         if os.getenv("AZURE_STORAGE_ACCOUNT"):
             container = blob_container()
-            prefix = f"jobs/{job['id']}"
-            for path in (output, folder / "rows.csv.gz"):
+            prefix = job_prefix(folder)
+            for path in (output, rows):
                 if path.exists():
                     upload(container, f"{prefix}/{path.name}", path)
             container.upload_blob(f"{prefix}/operation.json", json.dumps({
                 "operation": job["task"], "options": job["options"], "input": location,
             }), overwrite=True)
-        job.update(status="Completed")
+        job.update(status="Completed", has_rows=rows.is_file())
     except Exception as exc:
         message = (str(exc) or type(exc).__name__).splitlines()[0][:350]
         if os.getenv("AZURE_STORAGE_ACCOUNT") and not isinstance(exc, ValueError):

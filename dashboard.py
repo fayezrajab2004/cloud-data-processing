@@ -5,16 +5,21 @@ import pandas as pd
 import streamlit as st
 
 from benchmark import compare
-from jobs import status_of
+from jobs import archived_jobs, read_result, status_of
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def show_results(folder, task):
-    path = folder / "results.json"
-    data = read(path)
+def show_results(folder, job):
+    task = job["task"]
+    try:
+        result = read_result(folder, "results.json")
+        data = json.loads(result)
+    except Exception:
+        st.error("Could not load the results. Check storage and try again.")
+        return
     if task == "Statistics":
         details = data["columns"]
         values = {"Rows": data["rows"], "Columns": data["column_count"],
@@ -44,21 +49,25 @@ def show_results(folder, task):
             st.dataframe(data["preview"], hide_index=True, width="stretch")
         else:
             st.info("No rows remain after cleaning.")
-    rows = folder / "rows.csv.gz"
     with st.container(horizontal=True):
-        st.download_button("Download results", path.read_bytes(), f"{task}.json",
+        st.download_button("Download results", result, f"{task}.json",
                            "application/json", on_click="ignore")
-        if rows.exists():
-            st.download_button("Download all output rows", rows.read_bytes(),
-                               f"{task}.csv.gz", "application/gzip", on_click="ignore")
+        if job.get("has_rows") or (folder / "rows.csv.gz").is_file():
+            try:
+                rows = read_result(folder, "rows.csv.gz")
+            except Exception:
+                st.error("Could not load the CSV export. Check storage and try again.")
+            else:
+                st.download_button("Download all output rows", rows,
+                                   f"{task}.csv.gz", "application/gzip", on_click="ignore")
 
 
-def show_job(folder):
-    active = status_of(folder)["status"] in ("Queued", "Running")
+def show_job(folder, archived=None):
+    active = archived is None and status_of(folder)["status"] in ("Queued", "Running")
 
     @st.fragment(run_every=3 if active else None)
     def details():
-        job = status_of(folder)
+        job = archived if archived is not None else status_of(folder)
         state = job["status"]
         if active and state in ("Failed", "Completed"):
             st.rerun()
@@ -72,7 +81,7 @@ def show_job(folder):
             st.error(job["error"])
         elif state == "Completed":
             st.caption(f"Execution time: {job['seconds']:,} s")
-            show_results(folder, job["task"])
+            show_results(folder, job)
         else:
             st.info("Updates every 3 seconds. You can switch to another page.")
     details()
@@ -81,37 +90,52 @@ def show_job(folder):
 def history(root):
     st.title("Job history", anchor=False)
     st.button("Refresh", icon=":material/refresh:")
-    jobs = sorted([status_of(p.parent) for p in root.glob("*/status.json")],
-                  key=lambda j: j["submitted"], reverse=True)
+    local = {p.parent.name: status_of(p.parent) for p in root.glob("*/status.json")}
+    try:
+        archived = {job["id"]: job for job in archived_jobs(root)}
+    except Exception:
+        st.warning("Could not load archived job history. Local jobs are still available.")
+        archived = {}
+    jobs = sorted({**archived, **local}.items(), key=lambda item: item[1]["submitted"], reverse=True)
     if not jobs:
         st.info("Your submitted jobs will appear here.")
         return
-    table = [{"ID": j["id"][:8], "Dataset": j["dataset"], "Operation": j["task"],
+    table = [{"ID": job_id[:8], "Dataset": j["dataset"], "Operation": j["task"],
               "Status": j["status"], "Submitted (UTC)": j["submitted"],
-              "Seconds": j.get("seconds")} for j in jobs]
+              "Seconds": j.get("seconds")} for job_id, j in jobs]
     st.dataframe(table, hide_index=True, width="stretch")
-    labels = {j["id"]: f"{j['id'][:8]} · {j['task']} · {j['dataset']}" for j in jobs}
+    labels = {job_id: f"{job_id[:8]} · {j['task']} · {j['dataset']}" for job_id, j in jobs}
     selected = st.selectbox("Review job", labels.keys(), format_func=labels.get)
-    show_job(root / selected)
+    show_job(root / selected, None if selected in local else archived[selected])
 
 
 def performance():
     st.title("Performance", anchor=False)
     mode = st.radio("Benchmark", ["Local threads", "Cluster workers"], horizontal=True)
-    folder = Path("outputs/benchmarks") / mode.split()[1]
+    mode_key = "threads" if mode == "Local threads" else "workers"
+    folder = Path("outputs/benchmarks") / mode_key
+    files = list(folder.glob("*/*.json"))
+    if files:
+        folder = max(files, key=lambda path: path.stat().st_mtime_ns).parent
     runs = [read(p) for p in folder.glob("*.json")]
-    if not any(r["size"] == 1 for r in runs):
-        st.info("No baseline recorded. Run benchmark.py with a size of 1 first.")
+    if not runs:
+        st.info("No benchmark results recorded for this mode.")
         return
-    if len({r["data"] for r in runs}) != 1:
-        st.warning("These measurements use different datasets. Repeat with one input.")
-        return
-    st.caption(f"{runs[0]['data']} · Median of timed runs after warm-up · Raw records")
-    frame = pd.DataFrame(compare(runs))
-    st.bar_chart(frame.pivot(index="Size", columns="Task", values="Median (s)"),
-                 stack=False, x_label=mode, y_label="Median time (s)")
-    st.dataframe(frame.round(3), hide_index=True, width="stretch")
-    st.caption("Speedup = baseline time / measured time. Efficiency = speedup / size × 100%.")
-    st.download_button("Download table", frame.to_csv(index=False), "benchmark.csv", "text/csv")
+
+    try:
+        if any(run.get("mode", mode_key) != mode_key for run in runs):
+            raise ValueError(f"This folder contains results outside the {mode} mode.")
+        rows = list(compare(runs))
+    except ValueError as exc:
+        st.warning(str(exc))
+    else:
+        run = runs[0]
+        st.caption(f"Experiment {run['experiment_id']} · {run['data']} · Median of timed runs after warm-up")
+        frame = pd.DataFrame(rows)
+        st.bar_chart(frame.pivot(index="Size", columns="Task", values="Median (s)"),
+                     stack=False, x_label=mode, y_label="Median time (s)")
+        st.dataframe(frame.round(3), hide_index=True, width="stretch")
+        st.caption("Speedup = baseline time / measured time. Efficiency = speedup / size × 100%.")
+        st.download_button("Download table", frame.to_csv(index=False), "benchmark.csv", "text/csv")
     with st.expander("Raw timings in seconds"):
         st.json(runs)

@@ -1,4 +1,5 @@
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -165,9 +166,16 @@ def explore(source, root):
 def main():
     mode = "Azure Blob" if AZURE else "Local"
     st.html(f'<div class="brand">Spark Explorer <span>PySpark · {mode}</span></div>')
-    if "workspace_id" not in st.session_state:
-        st.session_state.workspace_id = uuid4().hex if AZURE else "local"
-    root = Path("outputs/jobs") / st.session_state.workspace_id
+    previous = st.session_state.get("workspace_id", "")
+    workspace = st.query_params.get("workspace", previous)
+    if not re.fullmatch(r"[0-9a-f]{32}", workspace):
+        workspace = uuid4().hex
+    if st.query_params.get("workspace") != workspace:
+        st.query_params["workspace"] = workspace
+    if previous and previous != workspace:
+        st.session_state.clear()
+    st.session_state.workspace_id = workspace
+    root = Path("outputs/jobs") / workspace
     page = st.radio("Navigation", ["Workspace", "Job history", "Performance"],
                     horizontal=True, label_visibility="collapsed")
     if page == "Job history":

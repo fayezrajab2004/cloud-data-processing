@@ -14,6 +14,9 @@ python -m unittest -v
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
+The local profile disables Spark SQL constraint propagation to avoid a Catalyst
+Java heap error when planning linear regression on the full taxi dataset after cleaning.
+
 The optional [NYC TLC sample](https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet)
 belongs in `data/yellow_tripdata_2024-01.parquet`. The CLI demo in `main.py`
 uses this file. The web app accepts other datasets.
@@ -27,10 +30,14 @@ uses this file. The web app accepts other datasets.
    Model inputs exclude incomplete or nonfinite rows. Regression uses a seeded 80/20 split.
 5. Open Job history for status, UTC times, settings, errors, JSON results and compressed CSV exports.
    Extract .gz files with gzip or 7-Zip. Treat text from untrusted files as data when importing into a spreadsheet.
+   Bookmark the full workspace URL to reopen the same history after refreshing or starting a new session.
 
 This is a single-process teaching app. One job runs at a time. The queue does not
-survive a process restart. The local profile shares history on this machine, so keep it
-on loopback. Inputs, metadata and results remain in ignored `outputs/jobs/` until removed.
+survive a process restart. A URL without `workspace` opens a new workspace. Anyone
+with the full workspace URL can access that workspace, so keep it private and keep
+the local demo on loopback. Inputs, job records and results stay in ignored
+`outputs/jobs/<workspace>/`. Old shared local records remain on disk under
+`outputs/jobs/local/` for the operator to recover privately.
 Streamlit keeps uploads and download buffers in memory. Its default upload limit is 200 MB.
 
 ## Azure handoff
@@ -53,14 +60,17 @@ For a private test, forward port 8501 over the team's existing SSH connection.
 For a shared link put an authenticated HTTPS reverse proxy with WebSocket support
 in front of Streamlit. The application itself does not provide login or tenant accounts.
 Use a single app process and protect the driver disk. Configure retention for local
-outputs and blobs. Azure mode scopes the history view to the current Streamlit session.
+outputs and blobs. Treat workspace URLs as private access links within the restricted demo.
 
 The Python SDK uses [DefaultAzureCredential](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-upload-python).
 The input is uploaded under `inputs/` once per selection. In the single-VM profile,
 each job stages the blob to a temporary file on that VM before Spark reads it.
-Results go under `jobs/<id>/` as `operation.json`, `results.json` and, when relevant,
-`rows.csv.gz`. Local copies support downloads. Verify both blob prefixes and the Spark UI
-on the VM with a small CSV before testing the full sample.
+Results go under `jobs/<workspace>/<job>/` as `operation.json`, `results.json` and,
+when relevant, `rows.csv.gz`. Final `status.json` records are archived there too.
+With the same workspace URL, Job history can list these records and serve downloads
+from Blob Storage when the local copies are missing. Legacy blobs under `jobs/<job>/`
+remain in the private container and require operator recovery because they have no
+workspace association. Verify the blob prefixes and Spark UI on the VM with a small CSV.
 
 For distributed execution set `SPARK_MASTER` to the actual cluster master, e.g.
 `spark://host:7077`, and `SPARK_USE_ABFSS=1`. This requires an ADLS Gen2 account
@@ -74,7 +84,8 @@ path with a real Spark job. Local threads on a VM are not independent worker nod
 ## Performance
 
 Run `python benchmark.py` with the sample to measure local thread counts 1, 2, 4 and 8.
-Keep the input file, machine, Spark settings and available resources fixed.
+Each local invocation gets a new experiment ID by default. If you pass `--experiment`,
+choose an unused ID. Keep the input file, machine, Spark settings and available resources fixed.
 For the original local run the Java active processor count was 8 and
 `spark.sql.files.maxPartitionBytes` was 4194304. Each task uses raw data, one warm-up
 and three timed actions. The measurements omit session startup, schema discovery,
@@ -86,11 +97,20 @@ input path and worker count for the environment.
 
 ```sh
 spark-submit --master spark://host:7077 --conf spark.dynamicAllocation.enabled=false \
-  benchmark.py --workers 1 --path abfss://container@account.dfs.core.windows.net/inputs/file.parquet
+  benchmark.py --experiment taxi-cluster-01 --workers 1 \
+  --path abfss://container@account.dfs.core.windows.net/inputs/file.parquet
 ```
 
-`--workers` labels the measured size. It does not provision or count machines.
-Repeat for 2, 4 and 8 workers or document available equivalents. Keep cores and memory
-per worker fixed. Start a separate results directory for each experiment by archiving
-`outputs/benchmarks/workers/` beforehand. Copy the JSON files to that directory on
-the web server if the driver is separate. Never mix local thread and cluster results.
+`--workers` labels the externally verified worker count. Repeat for 2, 4 and 8 or
+document available equivalents. Use the same `--experiment` for the sizes in one
+experiment and a fresh ID for each independent experiment. Keep cores and memory
+per worker fixed. Results are saved under `outputs/benchmarks/<mode>/<experiment>/`.
+Copy that experiment directory to the matching `threads` or `workers` directory on
+the web server if the driver is separate.
+
+Performance displays the most recently updated experiment for each mode. Speedup
+and efficiency require a size-1 baseline and matching experiment ID, dataset ID,
+tasks, repetition count and recorded Spark settings. The dataset ID uses the input
+file paths, sizes and modification times. Use the same unchanged input across sizes.
+Older JSON files without comparison metadata can still be viewed as raw timings
+when no new experiment exists for that mode.
