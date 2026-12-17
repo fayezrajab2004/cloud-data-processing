@@ -8,6 +8,10 @@ from benchmark import compare
 from jobs import archived_jobs, read_result, status_of
 
 
+def operation_label(task):
+    return "Hourly Aggregation" if task == "Hourly trips" else task
+
+
 def show_results(folder, job):
     task = job["task"]
     try:
@@ -67,7 +71,7 @@ def show_job(folder, archived=None):
         state = job["status"]
         if active and state in ("Failed", "Completed"):
             st.rerun()
-        st.subheader(f"{job['task']} · {state}", anchor=False)
+        st.subheader(f"{operation_label(job['task'])} · {state}", anchor=False)
         st.caption(f"Job {job['id'][:8]} · Submitted {job['submitted']} · "
                    f"Started {job.get('started', '—')} · Finished {job.get('finished', '—')}")
         with st.expander("Operation settings"):
@@ -99,11 +103,11 @@ def history(root):
     if not jobs:
         st.info("Your submitted jobs will appear here.")
         return
-    table = [{"ID": job_id[:8], "Dataset": j["dataset"], "Operation": j["task"],
+    table = [{"ID": job_id[:8], "Dataset": j["dataset"], "Operation": operation_label(j["task"]),
               "Status": j["status"], "Submitted (UTC)": j["submitted"],
               "Seconds": j.get("seconds")} for job_id, j in jobs]
     st.dataframe(table, hide_index=True, width="stretch")
-    labels = {job_id: f"{job_id[:8]} · {j['task']} · {j['dataset']}" for job_id, j in jobs}
+    labels = {job_id: f"{job_id[:8]} · {operation_label(j['task'])} · {j['dataset']}" for job_id, j in jobs}
     selected = st.selectbox("Review job", labels.keys(), format_func=labels.get)
     show_job(root / selected, None if selected in local else archived[selected])
 
@@ -136,8 +140,9 @@ def performance():
         run = runs[0]
         st.caption(f"{run['data']} · {run['parameters']['repeats']} runs per size · Median after warm-up")
         frame = pd.DataFrame(rows)
-        st.dataframe(frame.rename(columns={"Size": mode}).round(3), hide_index=True, width="stretch")
-        st.bar_chart(frame.pivot(index="Size", columns="Task", values="Median (s)"),
+        display_frame = frame.assign(Task=frame["Task"].map(operation_label))
+        st.dataframe(display_frame.rename(columns={"Size": mode}).round(3), hide_index=True, width="stretch")
+        st.bar_chart(display_frame.pivot(index="Size", columns="Task", values="Median (s)"),
                      stack=False, x_label=mode, y_label="Median time (s)")
         st.caption("Speedup = baseline time / measured time. Efficiency = speedup / size × 100%.")
         st.download_button("Download table", frame.to_csv(index=False), "benchmark.csv", "text/csv")

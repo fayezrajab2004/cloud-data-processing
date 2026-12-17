@@ -8,7 +8,7 @@ from uuid import uuid4
 import streamlit as st
 from pyspark.sql.types import NumericType, TimestampNTZType, TimestampType
 
-from dashboard import history, performance, show_job
+from dashboard import history, operation_label, performance, show_job
 from jobs import read_source, store_source, submit
 from spark_manager import get_spark
 
@@ -144,7 +144,7 @@ def explore(root):
     with st.expander(f"Preview · {len(preview)} rows shown · {len(schema)} columns", expanded=True):
         st.dataframe(preview, hide_index=True, height=min(260, 39 + 35 * len(preview)))
 
-    task = st.selectbox("Operation", TASKS)
+    task = st.selectbox("Operation", TASKS, format_func=operation_label)
     options = controls(schema, task)
     if options is not None and st.button("Run job", type="primary"):
         options["multiline"] = source["multiline"]
