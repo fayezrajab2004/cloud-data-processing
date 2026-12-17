@@ -74,43 +74,6 @@ def read_result(folder, name):
     return blob_container().download_blob(f"{job_prefix(folder)}/{name}").readall()
 
 
-def remember_input(root, source):
-    """Save a reference, never a second copy of the dataset."""
-    record = json.dumps(source)
-    if os.getenv("AZURE_STORAGE_ACCOUNT"):
-        blob_container().upload_blob(f"jobs/{root.name}/source.json", record, overwrite=True)
-    else:
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "source.json").write_text(record, encoding="utf-8")
-
-
-def restore_input(root):
-    if not os.getenv("AZURE_STORAGE_ACCOUNT"):
-        path = root / "source.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
-
-    container = blob_container()
-    key = f"jobs/{root.name}/source.json"
-    if container.get_blob_client(key).exists():
-        source = json.loads(container.download_blob(key).readall())
-    else:
-        # Older releases saved the input reference only after a successful job.
-        prefix = f"jobs/{root.name}/"
-        records = [b for b in container.list_blobs(name_starts_with=prefix)
-                   if re.fullmatch(prefix + r"[0-9a-f]{32}/operation\.json", b.name)]
-        if not records:
-            return None
-        latest = max(records, key=lambda b: b.last_modified)
-        operation = json.loads(container.download_blob(latest.name).readall())
-        status = json.loads(container.download_blob(latest.name.replace("operation.json", "status.json")).readall())
-        source = {"name": status["dataset"], "location": operation["input"],
-                  "multiline": operation["options"].get("multiline", False)}
-
-    if not re.fullmatch(r"inputs/[0-9a-f]{32}\.(csv|json|parquet)", source["location"]):
-        raise ValueError("Invalid stored file reference.")
-    return source
-
-
 def store_source(source, folder):
     folder.mkdir(parents=True, exist_ok=True)
     suffix = Path(source.name).suffix.lower()

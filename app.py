@@ -9,7 +9,7 @@ import streamlit as st
 from pyspark.sql.types import NumericType, TimestampNTZType, TimestampType
 
 from dashboard import history, performance, show_job
-from jobs import read_source, remember_input, restore_input, store_source, submit
+from jobs import read_source, store_source, submit
 from spark_manager import get_spark
 
 
@@ -26,7 +26,9 @@ def resources():
 
 def choose_source(root):
     file = st.file_uploader("Upload CSV, JSON or Parquet", type=["csv", "json", "parquet"])
-    if file is None and SAMPLE.is_file() and st.button("Use NYC taxi sample"):
+    if file is None and not SAMPLE.is_file():
+        st.link_button("Get the sample", "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
+    elif file is None and st.button("Use NYC taxi sample"):
         file = SAMPLE
     if file is None:
         return
@@ -40,9 +42,7 @@ def choose_source(root):
     except Exception:
         st.error("Upload failed. Check the connection and storage permissions, then select the file again.")
         return
-    st.session_state.restore = False
     st.session_state.source = dict(name=file.name, location=location, multiline=multiline)
-    st.session_state.save_reference = True
     st.rerun()
 
 
@@ -110,7 +110,7 @@ def explore(root):
     title, action = st.columns([4, 1])
     title.text(source["name"])
     if action.button("Change file"):
-        for key in ("source", "latest", "snapshot", "save_reference", "clean_duplicates", "clean_missing"):
+        for key in ("source", "latest", "snapshot", "clean_duplicates", "clean_missing"):
             state.pop(key, None)
         st.rerun()
 
@@ -119,16 +119,8 @@ def explore(root):
                                 key="multiline", help="Leave unchecked for JSON Lines.")
         if multiline != source["multiline"]:
             source["multiline"] = multiline
-            state.save_reference = True
             state.pop("snapshot", None)
             state.pop("latest", None)
-
-    if state.get("save_reference"):
-        try:
-            remember_input(root, source)
-            state.save_reference = False
-        except Exception:
-            st.warning("The file is open, but its link could not be saved for the next session.")
 
     if "snapshot" not in state:
         try:
@@ -168,14 +160,12 @@ def explore(root):
 def main():
     state = st.session_state
     workspace = st.query_params.get("workspace", "")
-    returning = bool(re.fullmatch(r"[0-9a-f]{32}", workspace))
-    if not returning:
+    if not re.fullmatch(r"[0-9a-f]{32}", workspace):
         workspace = uuid4().hex
         st.query_params["workspace"] = workspace
     if state.get("workspace_id") != workspace:
         state.clear()
         state.workspace_id = workspace
-        state.restore = returning
     root = Path("outputs/jobs") / workspace
     st.title("Spark Explorer", anchor=False)
     page = st.radio("Navigation", ["Workspace", "Job history", "Performance"],
@@ -184,20 +174,10 @@ def main():
         history(root)
     elif page == "Performance":
         performance()
+    elif "source" in state:
+        explore(root)
     else:
-        if state.restore:
-            try:
-                saved = restore_input(root)
-                if saved:
-                    state.source = saved
-                state.restore = False
-            except Exception:
-                st.warning("Could not restore the last file. Retry or choose another file.")
-                st.button("Retry restore")
-        if "source" in state:
-            explore(root)
-        else:
-            choose_source(root)
+        choose_source(root)
 
 
 main()

@@ -18,7 +18,7 @@ python -m streamlit run app.py --server.address 127.0.0.1
 
 On Windows PowerShell use `.\.venv\Scripts\Activate.ps1` instead of the second
 line. Run from an English path if Spark cannot resolve a Windows folder.
-Open http://127.0.0.1:8501 and bookmark the **full URL** after the page loads.
+Open http://127.0.0.1:8501 and bookmark the **full URL** to reopen the same job history.
 Keep the workspace identifier private.
 
 The local profile disables Spark SQL constraint propagation to avoid a Catalyst
@@ -38,22 +38,6 @@ uses this file. The web app accepts other datasets.
 5. Open Job history for status, UTC times, settings, errors, JSON results and compressed CSV exports.
    Extract .gz files with gzip or 7-Zip. Treat text from untrusted files as data when importing into a spreadsheet.
 6. Open Performance to compare timings. Local threads and cluster workers have separate results.
-
-## Reopening a file
-
-After a disconnect, return to the same URL including `?workspace=...`. Workspace
-reopens the last saved input and JSON mode. Change file lets you select another
-dataset. The saved reference changes when the new upload succeeds. Job history
-keeps previous runs. A bare URL creates a separate workspace.
-
-The app keeps the file name, storage reference and JSON setting in
-`outputs/jobs/<workspace>/source.json` locally or `jobs/<workspace>/source.json`
-in the private Azure container. The dataset is not uploaded again on refresh.
-For older Azure workspaces without this record the app checks the latest saved
-`operation.json` and its matching job status. An older upload with no saved job
-cannot be matched to a workspace automatically. If the input has been removed
-or the upload never finished, select the file again. A workspace link also
-gives access to the input, so never publish it in screenshots or the demo URL.
 
 This is a single-process teaching app. One job runs at a time. The queue does not
 survive a process restart. A URL without `workspace` opens a new workspace. Anyone
@@ -80,10 +64,6 @@ python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
 For a private test, forward port 8501 over the team's existing SSH connection.
-Check recovery with a small test file before running the full dataset. Refresh
-the same workspace, verify the preview, submit Statistics and check that the
-input count under `inputs/` has not increased. Open the bare URL in a new
-browser session and verify it has no previous file or jobs.
 For a shared link put an authenticated HTTPS reverse proxy with WebSocket support
 in front of Streamlit. The application itself does not provide login or tenant accounts.
 Use a single app process and protect the driver disk. Configure retention for local
