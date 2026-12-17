@@ -8,10 +8,6 @@ from benchmark import compare
 from jobs import archived_jobs, read_result, status_of
 
 
-def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def show_results(folder, job):
     task = job["task"]
     try:
@@ -27,8 +23,8 @@ def show_results(folder, job):
     else:
         values = {k: v for k, v in data.items() if not isinstance(v, list)}
     if values:
-        for col, (label, value) in zip(st.columns(len(values)), values.items()):
-            col.metric(label, f"{value:,}" if isinstance(value, int) else f"{value:.5g}", border=True)
+        st.write(" · ".join(f"{label}: {value:,}" if isinstance(value, int)
+                           else f"{label}: {value:.5g}" for label, value in values.items()))
     if task == "Statistics":
         st.dataframe(details, hide_index=True, width="stretch", column_config={
             "column": "Column", "data_type": "Type",
@@ -36,10 +32,10 @@ def show_results(folder, job):
         })
         st.caption("Distinct values include null once. Missing counts include nulls only.")
     if "hours" in data:
-        st.bar_chart(data["hours"], x="hour", y="count", color="#1e40af")
+        st.bar_chart(data["hours"], x="hour", y="count")
         st.dataframe(data["hours"], hide_index=True)
     if "clusters" in data:
-        st.bar_chart(data["clusters"], x="prediction", y="count", color="#1e40af")
+        st.bar_chart(data["clusters"], x="prediction", y="count")
         st.dataframe(data["clusters"], hide_index=True, column_config={"prediction": "Cluster"})
         if min(row["count"] for row in data["clusters"]) < 5:
             st.warning("A cluster has fewer than five rows. Check for outliers.")
@@ -72,7 +68,6 @@ def show_job(folder, archived=None):
         if active and state in ("Failed", "Completed"):
             st.rerun()
         st.subheader(f"{job['task']} · {state}", anchor=False)
-        st.text(job["dataset"])
         st.caption(f"Job {job['id'][:8]} · Submitted {job['submitted']} · "
                    f"Started {job.get('started', '—')} · Finished {job.get('finished', '—')}")
         with st.expander("Operation settings"):
@@ -88,9 +83,13 @@ def show_job(folder, archived=None):
 
 
 def history(root):
-    st.title("Job history", anchor=False)
-    st.button("Refresh", icon=":material/refresh:")
-    local = {p.parent.name: status_of(p.parent) for p in root.glob("*/status.json")}
+    st.button("Refresh")
+    local = {}
+    for path in root.glob("*/status.json"):
+        try:
+            local[path.parent.name] = status_of(path.parent)
+        except (OSError, ValueError, KeyError):
+            st.warning("A job record could not be read. Refresh to try again.")
     try:
         archived = {job["id"]: job for job in archived_jobs(root)}
     except Exception:
@@ -110,14 +109,17 @@ def history(root):
 
 
 def performance():
-    st.title("Performance", anchor=False)
     mode = st.radio("Benchmark", ["Local threads", "Cluster workers"], horizontal=True)
     mode_key = "threads" if mode == "Local threads" else "workers"
     folder = Path("outputs/benchmarks") / mode_key
-    files = list(folder.glob("*/*.json"))
-    if files:
-        folder = max(files, key=lambda path: path.stat().st_mtime_ns).parent
-    runs = [read(p) for p in folder.glob("*.json")]
+    try:
+        files = list(folder.glob("*/*.json"))
+        if files:
+            folder = max(files, key=lambda path: path.stat().st_mtime_ns).parent
+        runs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))]
+    except (OSError, ValueError):
+        st.warning("Could not read the benchmark files. Retry after the run finishes.")
+        return
     if not runs:
         st.info("No benchmark results recorded for this mode.")
         return
@@ -126,15 +128,17 @@ def performance():
         if any(run.get("mode", mode_key) != mode_key for run in runs):
             raise ValueError(f"This folder contains results outside the {mode} mode.")
         rows = list(compare(runs))
+    except (KeyError, TypeError, AttributeError, ZeroDivisionError):
+        st.warning("Incomplete benchmark data. Check the settings and timings for each size.")
     except ValueError as exc:
         st.warning(str(exc))
     else:
         run = runs[0]
-        st.caption(f"Experiment {run['experiment_id']} · {run['data']} · Median of timed runs after warm-up")
+        st.caption(f"{run['data']} · {run['parameters']['repeats']} runs per size · Median after warm-up")
         frame = pd.DataFrame(rows)
+        st.dataframe(frame.rename(columns={"Size": mode}).round(3), hide_index=True, width="stretch")
         st.bar_chart(frame.pivot(index="Size", columns="Task", values="Median (s)"),
                      stack=False, x_label=mode, y_label="Median time (s)")
-        st.dataframe(frame.round(3), hide_index=True, width="stretch")
         st.caption("Speedup = baseline time / measured time. Efficiency = speedup / size × 100%.")
         st.download_button("Download table", frame.to_csv(index=False), "benchmark.csv", "text/csv")
     with st.expander("Raw timings in seconds"):

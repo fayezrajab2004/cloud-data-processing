@@ -9,43 +9,41 @@ import streamlit as st
 from pyspark.sql.types import NumericType, TimestampNTZType, TimestampType
 
 from dashboard import history, performance, show_job
-from jobs import read_source, store_source, submit
+from jobs import read_source, remember_input, restore_input, store_source, submit
 from spark_manager import get_spark
 
 
 SAMPLE = Path("data/yellow_tripdata_2024-01.parquet")
-AZURE = bool(os.getenv("AZURE_STORAGE_ACCOUNT"))
+TASKS = ["Statistics", "Preparation", "Correlation", "Hourly trips", "Linear regression", "K-Means"]
 st.set_page_config(page_title="Spark Explorer", layout="wide")
-st.html(Path(__file__).with_name("style.css"))
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def resources():
     spark = get_spark(os.getenv("SPARK_MASTER", "local[2]"))
     return spark, ThreadPoolExecutor(max_workers=1)
 
 
-
-def choose_source():
-    left, right = st.columns([3, 2], gap="medium")
-    with left.container(border=True, key="upload"):
-        st.subheader("Upload a dataset", anchor=False)
-        upload = st.file_uploader(
-            "Choose a CSV, JSON or Parquet file",
-            type=["csv", "json", "parquet"],
-        )
-        if upload:
-            return upload
-
-    with right.container(border=True, key="example"):
-        st.caption("SAMPLE DATASET")
-        st.subheader("NYC Yellow Taxi", anchor=False)
-        st.write("January 2024 · Parquet")
-        if SAMPLE.is_file():
-            if st.button("Open sample", icon=":material/arrow_forward:"):
-                return SAMPLE
-        else:
-            st.link_button("Get the sample", "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet")
+def choose_source(root):
+    file = st.file_uploader("Upload CSV, JSON or Parquet", type=["csv", "json", "parquet"])
+    if file is None and SAMPLE.is_file() and st.button("Use NYC taxi sample"):
+        file = SAMPLE
+    if file is None:
+        return
+    multiline = False
+    if file.name.lower().endswith(".json"):
+        start = bytes(file.getbuffer()[:1024]).removeprefix(b"\xef\xbb\xbf").lstrip()
+        multiline = start.startswith(b"[")
+    try:
+        with st.spinner("Saving file…"):
+            location = store_source(file, root / "inputs")
+    except Exception:
+        st.error("Upload failed. Check the connection and storage permissions, then select the file again.")
+        return
+    st.session_state.restore = False
+    st.session_state.source = dict(name=file.name, location=location, multiline=multiline)
+    st.session_state.save_reference = True
+    st.rerun()
 
 
 def preferred(columns, defaults):
@@ -53,16 +51,11 @@ def preferred(columns, defaults):
 
 
 def controls(schema, task):
+    if task == "Statistics":
+        return {}
+
     options = {}
     names = schema.names
-    numeric = [c.name for c in schema if isinstance(c.dataType, NumericType)]
-    dates = [c.name for c in schema if isinstance(c.dataType, (TimestampType, TimestampNTZType))]
-    if task == "Statistics":
-        st.caption("Count rows, columns, types, nulls and distinct values across the entire dataset.")
-        return options
-
-    if task != "Preparation":
-        st.caption("Cleaning is applied before this operation. The original file stays unchanged.")
     if st.checkbox("Remove rows with missing values", key="clean_missing"):
         options["missing"] = st.multiselect("Check these columns", names, default=names)
         if not options["missing"]:
@@ -73,124 +66,138 @@ def controls(schema, task):
         if not (options.get("missing") or options["duplicates"]):
             st.info("Choose a cleaning operation to preview and download the prepared data.")
             return
-    elif task == "Hourly trips":
+        return options
+    if task == "Hourly trips":
+        dates = [c.name for c in schema if isinstance(c.dataType, (TimestampType, TimestampNTZType))]
         if not dates:
             st.info("This operation needs timestamps with a time of day, not just a date.")
             return
         options["columns"] = [st.selectbox("Timestamp", dates)]
-    else:
-        if len(numeric) < 2:
-            st.info("This operation needs at least two numeric columns.")
+        return options
+
+    numeric = [c.name for c in schema if isinstance(c.dataType, NumericType)]
+    if len(numeric) < 2:
+        st.info("Choose a dataset with at least two numeric columns.")
+        return
+    defaults = preferred(numeric, ["trip_distance", "fare_amount"])
+    if task == "Correlation":
+        selected = st.multiselect("Two numeric columns", numeric, defaults, max_selections=2)
+        if len(selected) != 2:
             return
-        defaults = preferred(numeric, ["trip_distance", "fare_amount"])
-        if task == "Correlation":
-            selected = st.multiselect("Two numeric columns", numeric, defaults, max_selections=2)
-            if len(selected) != 2:
-                return
-        elif task == "Linear regression":
-            target = st.selectbox("Target", numeric, index=numeric.index("fare_amount")
-                                  if "fare_amount" in numeric else len(numeric)-1)
-            available = [n for n in numeric if n != target]
-            features = st.multiselect("Features", available,
-                                      preferred(available, ["trip_distance", "passenger_count"]))
-            if not features:
-                return
-            selected = features + [target]
-            options["target"] = target
-            st.caption("80/20 split · seed 42 · output contains test predictions only.")
-        else:
-            selected = st.multiselect("Features", numeric, defaults)
-            options["k"] = st.number_input("Clusters (k)", 2, 30, 3)
-            options["scale"] = st.checkbox("Standardize features", value=True)
-            if not selected:
-                return
-        options["columns"] = selected
-        st.caption("Rows with null, infinite or NaN values in selected inputs are excluded.")
+    elif task == "Linear regression":
+        index = numeric.index("fare_amount") if "fare_amount" in numeric else len(numeric) - 1
+        target = st.selectbox("Target", numeric, index=index)
+        available = [n for n in numeric if n != target]
+        features = st.multiselect("Features", available,
+                                  preferred(available, ["trip_distance", "passenger_count"]))
+        if not features:
+            return
+        selected = features + [target]
+        options["target"] = target
+    else:
+        selected = st.multiselect("Features", numeric, defaults)
+        options["k"] = st.number_input("Clusters (k)", 2, 30, 3)
+        options["scale"] = st.checkbox("Standardize features", value=True)
+        if not selected:
+            return
+    options["columns"] = selected
     return options
 
 
-def explore(source, root):
+def explore(root):
     state = st.session_state
+    source = state.source
     title, action = st.columns([4, 1])
-    title.text(source.name)
-    if action.button("Change file", width="stretch"):
-        for key in ("source", "location", "latest", "snapshot", "clean_duplicates", "clean_missing"):
+    title.text(source["name"])
+    if action.button("Change file"):
+        for key in ("source", "latest", "snapshot", "save_reference", "clean_duplicates", "clean_missing"):
             state.pop(key, None)
         st.rerun()
 
-    multiline = False
-    if source.name.lower().endswith(".json"):
-        start = bytes(source.getbuffer()[:1024]).removeprefix(b"\xef\xbb\xbf").lstrip()
-        multiline = st.checkbox("Read as one JSON document (multi-line)", value=start.startswith(b"["),
-                                help="Leave unchecked for JSON Lines.")
-    try:
-        if "location" not in state:
-            with st.spinner("Saving input…"):
-                state.location = store_source(source, root / "inputs")
-        if "snapshot" not in state or state.snapshot[0] != multiline:
+    if source["name"].lower().endswith(".json"):
+        multiline = st.checkbox("Read as one JSON document", value=source["multiline"],
+                                key="multiline", help="Leave unchecked for JSON Lines.")
+        if multiline != source["multiline"]:
+            source["multiline"] = multiline
+            state.save_reference = True
+            state.pop("snapshot", None)
             state.pop("latest", None)
-            with st.spinner("Reading with Spark…"), TemporaryDirectory() as staging:
+
+    if state.get("save_reference"):
+        try:
+            remember_input(root, source)
+            state.save_reference = False
+        except Exception:
+            st.warning("The file is open, but its link could not be saved for the next session.")
+
+    if "snapshot" not in state:
+        try:
+            with st.spinner("Reading data…"), TemporaryDirectory() as staging:
                 spark, _ = resources()
-                data = read_source(spark, state.location, multiline, staging)
-                if not data.columns or len(set(c.lower() for c in data.columns)) != len(data.columns):
-                    raise ValueError("Use unique, non-empty column names.")
-                state.snapshot = (multiline, data.schema, data.limit(20).toPandas())
-    except Exception as exc:
-        st.error("Could not read the file. Check the format, JSON mode or storage configuration.")
-        if not AZURE:
-            st.code(str(exc)[:500])
-        return
+                data = read_source(spark, source["location"], source["multiline"], staging)
+                names = {c.lower() for c in data.columns if c.strip()}
+                if not names or len(names) != len(data.columns):
+                    st.error("Check that the file has unique column names.")
+                    return
+                state.snapshot = data.schema, data.limit(20).toPandas()
+        except Exception:
+            st.error("Cannot open this file. Check the file format, storage access and Spark connection.")
+            st.button("Retry")
+            return
 
-    _, schema, preview = state.snapshot
+    schema, preview = state.snapshot
     if preview.empty:
-        st.warning("No rows found. Choose a different file.")
+        st.warning("No rows found. Choose another file.")
         return
-    with st.expander(f"Data preview · {len(preview)} rows shown · {len(schema)} columns", expanded=True):
-        st.dataframe(preview, hide_index=True, width="stretch", height=min(260, 39 + 35 * len(preview)))
+    with st.expander(f"Preview · {len(preview)} rows shown · {len(schema)} columns", expanded=True):
+        st.dataframe(preview, hide_index=True, height=min(260, 39 + 35 * len(preview)))
 
-    with st.container(border=True, key="operations"):
-        task = st.selectbox("Operation", ["Statistics", "Preparation", "Correlation", "Hourly trips",
-                                          "Linear regression", "K-Means"])
-        options = controls(schema, task)
-        if options is not None:
-            options["multiline"] = multiline
-            label = "Calculate statistics" if task == "Statistics" else "Run job"
-            if st.button(label, type="primary", icon=":material/play_arrow:"):
-                spark, pool = resources()
-                state.latest = submit(pool, spark, root, source.name, state.location, task, options)
+    task = st.selectbox("Operation", TASKS)
+    options = controls(schema, task)
+    if options is not None and st.button("Run job", type="primary"):
+        options["multiline"] = source["multiline"]
+        spark, pool = resources()
+        try:
+            state.latest = submit(pool, spark, root, source["name"], source["location"], task, options)
+        except OSError:
+            st.error("Could not save the job. Check disk space and write permissions.")
     if "latest" in state:
-        st.caption("LAST SUBMITTED JOB")
         show_job(state.latest)
 
 
 def main():
-    mode = "Azure Blob" if AZURE else "Local"
-    st.html(f'<div class="brand">Spark Explorer <span>PySpark · {mode}</span></div>')
-    previous = st.session_state.get("workspace_id", "")
-    workspace = st.query_params.get("workspace", previous)
-    if not re.fullmatch(r"[0-9a-f]{32}", workspace):
+    state = st.session_state
+    workspace = st.query_params.get("workspace", "")
+    returning = bool(re.fullmatch(r"[0-9a-f]{32}", workspace))
+    if not returning:
         workspace = uuid4().hex
-    if st.query_params.get("workspace") != workspace:
         st.query_params["workspace"] = workspace
-    if previous and previous != workspace:
-        st.session_state.clear()
-    st.session_state.workspace_id = workspace
+    if state.get("workspace_id") != workspace:
+        state.clear()
+        state.workspace_id = workspace
+        state.restore = returning
     root = Path("outputs/jobs") / workspace
+    st.title("Spark Explorer", anchor=False)
     page = st.radio("Navigation", ["Workspace", "Job history", "Performance"],
                     horizontal=True, label_visibility="collapsed")
     if page == "Job history":
         history(root)
     elif page == "Performance":
         performance()
-    elif "source" in st.session_state:
-        explore(st.session_state.source, root)
     else:
-        st.title("Explore your data", anchor=False)
-        st.write("Preview, clean and analyze datasets with Apache Spark.")
-        selected = choose_source()
-        if selected is not None:
-            st.session_state.source = selected
-            st.rerun()
+        if state.restore:
+            try:
+                saved = restore_input(root)
+                if saved:
+                    state.source = saved
+                state.restore = False
+            except Exception:
+                st.warning("Could not restore the last file. Retry or choose another file.")
+                st.button("Retry restore")
+        if "source" in state:
+            explore(root)
+        else:
+            choose_source(root)
 
 
 main()

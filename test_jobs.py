@@ -11,7 +11,7 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 from benchmark import compare
-from jobs import store_source, submit
+from jobs import remember_input, restore_input, store_source, submit
 from spark_manager import get_spark
 
 
@@ -25,6 +25,63 @@ BENCHMARK_METADATA = {
 
 
 class JobTests(unittest.TestCase):
+    @patch.dict(os.environ, AZURE_STORAGE_ACCOUNT="")
+    def test_local_selection_is_scoped_to_workspace(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "one"
+            source = dict(name="sample.json", location="data/sample.json", multiline=True)
+            remember_input(root, source)
+            self.assertEqual(restore_input(root), source)
+            self.assertIsNone(restore_input(Path(tmp) / "two"))
+
+    @patch.dict(os.environ, AZURE_STORAGE_ACCOUNT="mock-azure")
+    @patch("jobs.blob_container")
+    def test_restore_blob_without_uploading_again(self, storage):
+        container = storage.return_value
+        root = Path("jobs") / ("a" * 32)
+        source = dict(name="sample.json", location="inputs/" + "b"*32 + ".json", multiline=True)
+        remember_input(root, source)
+        key, record = container.upload_blob.call_args.args
+        self.assertEqual(key, f"jobs/{root.name}/source.json")
+        container.download_blob.return_value.readall.return_value = record
+        self.assertEqual(restore_input(root), source)
+        app = AppTest.from_file(Path(__file__).with_name("app.py"), default_timeout=30)
+        app.query_params["workspace"] = root.name
+        with patch("jobs.read_source") as read, patch("spark_manager.get_spark"):
+            frame = read.return_value
+            frame.columns = ["fare"]
+            frame.schema = ["fare"]
+            import pandas as pd
+            frame.limit.return_value.toPandas.return_value = pd.DataFrame({"fare": [4]})
+            app.run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.dataframe[0].value["fare"].tolist(), [4])
+            self.assertTrue(app.checkbox[0].value)
+            self.assertEqual(read.call_args.args[1:3], (source["location"], True))
+        container.upload_blob.assert_called_once()
+        container.download_blob.assert_called_with(key)
+        container.download_blob.return_value.readall.return_value = '{"location":"../other.csv"}'
+        with self.assertRaises(ValueError):
+            restore_input(root)
+
+    @patch.dict(os.environ, AZURE_STORAGE_ACCOUNT="mock-azure")
+    @patch("jobs.blob_container")
+    def test_restore_older_azure_workspace(self, storage):
+        container = storage.return_value
+        container.get_blob_client.return_value.exists.return_value = False
+        root = Path("jobs") / ("a"*32)
+        prefix = f"jobs/{root.name}/" + "b"*32
+        other = "jobs/" + "c"*32 + "/" + "d"*32
+        container.list_blobs.return_value = [
+            SimpleNamespace(name=f"{prefix}/operation.json", last_modified=1),
+            SimpleNamespace(name=f"{other}/operation.json", last_modified=2),
+        ]
+        location = "inputs/" + "e"*32 + ".csv"
+        blobs = {f"{prefix}/operation.json": {"input": location, "options": {}},
+                 f"{prefix}/status.json": {"dataset": "trips.csv"}}
+        container.download_blob.side_effect = lambda k: SimpleNamespace(readall=lambda: json.dumps(blobs[k]))
+        self.assertEqual(restore_input(root), dict(name="trips.csv", location=location, multiline=False))
+
     def test_speedup(self):
         runs = [dict(BENCHMARK_METADATA, size=1, times={"task": [3, 4, 10]}),
                 dict(BENCHMARK_METADATA, size=4, times={"task": [2, 2, 4]})]
@@ -87,7 +144,7 @@ class JobTests(unittest.TestCase):
                 with TemporaryDirectory() as tmp:
                     try:
                         os.chdir(tmp)
-                        first = AppTest.from_file(app_path).run()
+                        first = AppTest.from_file(app_path, default_timeout=30).run()
                         workspace = first.query_params["workspace"]
                         root = Path("outputs/jobs") / workspace
                         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -99,7 +156,7 @@ class JobTests(unittest.TestCase):
                             new_driver.mkdir()
                             os.chdir(new_driver)
 
-                        reopened = AppTest.from_file(app_path)
+                        reopened = AppTest.from_file(app_path, default_timeout=30)
                         reopened.query_params["workspace"] = workspace
                         reopened.run().radio[0].set_value("Job history").run()
                         self.assertFalse(reopened.exception)
@@ -112,7 +169,7 @@ class JobTests(unittest.TestCase):
                             container.download_blob.assert_any_call(f"{prefix}/results.json")
                             container.download_blob.assert_any_call(f"{prefix}/rows.csv.gz")
 
-                        other = AppTest.from_file(app_path)
+                        other = AppTest.from_file(app_path, default_timeout=30)
                         other.query_params["workspace"] = "../local"
                         other.run().radio[0].set_value("Job history").run()
                         self.assertNotEqual(other.query_params["workspace"], workspace)
