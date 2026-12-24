@@ -1,123 +1,109 @@
 # Spark Explorer
 
-Streamlit and PySpark workspace for CSV, JSON Lines, multiline JSON and Parquet.
-Use Python 3.10 and Java 17. Keep the checkout in a path without spaces if Spark
-has trouble starting on Windows.
+A cloud-based parallel data processing service built
+using Python, PySpark, Streamlit and Microsoft Azure.
 
-## Local development
+## Features
 
-From the repository, create an isolated environment and start the app.
+- Upload CSV, JSON and Parquet files.
+- Preview and clean data.
+- Calculate data statistics.
+- Correlation and Hourly Aggregation.
+- Linear Regression and K-Means.
+- View job history and download results.
+- Compare performance with different worker counts.
+
+## Requirements
+
+- Python 3.10
+- Java 17
+
+## Local Setup
 
 ```sh
 python -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m unittest -v
+```
+
+Activate the virtual environment on Linux:
+
+```sh
+source .venv/bin/activate
+```
+
+Or on Windows CMD:
+
+```cmd
+.venv\Scripts\activate
+```
+
+Install dependencies and run the application:
+
+```sh
+pip install -r requirements.txt
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-On Windows PowerShell use `.\.venv\Scripts\Activate.ps1` instead of the second
-line. Run from an English path if Spark cannot resolve a Windows folder.
-Open http://127.0.0.1:8501 and bookmark the **full URL** to reopen the same job history.
-Keep the workspace identifier private.
+Open http://127.0.0.1:8501.
 
-The local profile disables Spark SQL constraint propagation to avoid a Catalyst
-Java heap error when planning linear regression on the full taxi dataset after cleaning.
+The NYC taxi sample can be downloaded from
+[NYC TLC](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
+and saved as `data/yellow_tripdata_2024-01.parquet`.
 
-The optional [NYC TLC sample](https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet)
-belongs in `data/yellow_tripdata_2024-01.parquet`. The CLI demo in `main.py`
-uses this file. The web app accepts other datasets.
+## Azure Deployment
 
-1. Open Workspace, upload a file or choose the sample. CSV assumes headers and comma separators.
-2. Choose Statistics and click Run job to save five measures. Preview shows up to 20 rows.
-3. In Preparation, select columns for missing-value checks and choose whether to drop exact duplicates.
-   The original stays unchanged. Repeat or retain those selections when running an analysis.
-4. Choose two numeric columns for Pearson correlation, a timestamp for hourly counts,
-   a numeric target and features for regression, or features and k for clustering.
-   Model inputs exclude incomplete or nonfinite rows. Regression uses a seeded 80/20 split.
-5. Open Job history for status, UTC times, settings, errors, JSON results and compressed CSV exports.
-   Extract .gz files with gzip or 7-Zip. Treat text from untrusted files as data when importing into a spreadsheet.
-6. Open Performance to compare timings. Local threads and cluster workers have separate results.
+The application runs on an Azure virtual machine using
+Spark Standalone and Azure Data Lake Storage Gen2.
 
-This is a single-process teaching app. One job runs at a time. The queue does not
-survive a process restart. A URL without `workspace` opens a new workspace. Anyone
-with the full workspace URL can access that workspace, so keep it private and keep
-the local demo on loopback. Inputs, job records and results stay in ignored
-`outputs/jobs/<workspace>/`. Old shared local records remain on disk under
-`outputs/jobs/local/` for the operator to recover privately.
-Streamlit keeps uploads and download buffers in memory. Its default upload limit is 200 MB.
-
-## Azure handoff
-
-Use a separate test deployment with an existing private Blob container and a VM identity
-that can read and write blobs in that container. Install Java 17 and Python 3.10 with venv.
-Do not commit credentials. Set variables on the VM before starting Streamlit.
+Install Azure dependencies:
 
 ```sh
-python3.10 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-azure.txt
-export AZURE_STORAGE_ACCOUNT='replace_with_account_name'
-export AZURE_STORAGE_CONTAINER='replace_with_container_name'
-export SPARK_MASTER='local[2]'
-python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+pip install -r requirements-azure.txt
 ```
 
-For a private test, forward port 8501 over the team's existing SSH connection.
-For a shared link put an authenticated HTTPS reverse proxy with WebSocket support
-in front of Streamlit. The application itself does not provide login or tenant accounts.
-Use a single app process and protect the driver disk. Configure retention for local
-outputs and blobs. Treat workspace URLs as private access links within the restricted demo.
-
-The Python SDK uses [DefaultAzureCredential](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-upload-python).
-The input is uploaded under `inputs/` once per selection. In the single-VM profile,
-each job stages the blob to a temporary file on that VM before Spark reads it.
-Results go under `jobs/<workspace>/<job>/` as `operation.json`, `results.json` and,
-when relevant, `rows.csv.gz`. Final `status.json` records are archived there too.
-With the same workspace URL, Job history can list these records and serve downloads
-from Blob Storage when the local copies are missing. Legacy blobs under `jobs/<job>/`
-remain in the private container and require operator recovery because they have no
-workspace association. Verify the blob prefixes and Spark UI on the VM with a small CSV.
-
-For distributed execution set `SPARK_MASTER` to the actual cluster master, e.g.
-`spark://host:7077`, and `SPARK_USE_ABFSS=1`. This requires an ADLS Gen2 account
-with the same container, a matching Hadoop Azure connector and authenticated
-[ABFS access](https://hadoop.apache.org/docs/stable/hadoop-azure/abfs.html) on driver
-and executors. The Python SDK credentials alone do not configure Hadoop.
-Run the driver where all workers can reach it. Do not reuse the Windows
-loopback environment script on a cluster. Confirm the active executors and input
-path with a real Spark job. Local threads on a VM are not independent worker nodes.
-
-## Performance
-
-Run `python benchmark.py` with the sample to measure local thread counts 1, 2, 4 and 8.
-Each local invocation gets a new experiment ID by default. If you pass `--experiment`,
-choose an unused ID. Keep the input file, machine, Spark settings and available resources fixed.
-For the original local run the Java active processor count was 8 and
-`spark.sql.files.maxPartitionBytes` was 4194304. Each task uses raw data, one warm-up
-and three timed actions. The measurements omit session startup, schema discovery,
-UI rendering and export. Performance shows medians, speedup and efficiency.
-
-For each actual cluster size, configure a fixed set of workers externally and verify
-their number in Spark UI, then run from the same driver directory. Replace the master,
-input path and worker count for the environment.
+Set the environment variables:
 
 ```sh
-spark-submit --master spark://host:7077 --conf spark.dynamicAllocation.enabled=false \
-  benchmark.py --experiment taxi-cluster-01 --workers 1 \
+export AZURE_STORAGE_ACCOUNT='account_name'
+export AZURE_STORAGE_CONTAINER='container_name'
+export SPARK_MASTER='spark://127.0.0.1:7077'
+export SPARK_USE_ABFSS=1
+```
+
+Configure the Hadoop Azure connector and managed identity
+access before running Spark.
+
+Input files and job results are stored in Azure Storage.
+Nginx provides HTTPS access to the application.
+
+The application does not require login.
+Use public datasets and keep workspace URLs private.
+Restrict access during testing and never commit credentials.
+
+## Performance Tests
+
+Run local benchmarks:
+
+```sh
+python benchmark.py
+```
+
+For cluster benchmarks:
+
+```sh
+spark-submit --master spark://127.0.0.1:7077 \
+  --conf spark.dynamicAllocation.enabled=false \
+  benchmark.py --experiment taxi-test --workers 1 \
   --path abfss://container@account.dfs.core.windows.net/inputs/file.parquet
 ```
 
-`--workers` labels the externally verified worker count. Repeat for 2, 4 and 8 or
-document available equivalents. Use the same `--experiment` for the sizes in one
-experiment and a fresh ID for each independent experiment. Keep cores and memory
-per worker fixed. Results are saved under `outputs/benchmarks/<mode>/<experiment>/`.
-Copy that experiment directory to the matching `threads` or `workers` directory on
-the web server if the driver is separate.
+Configure and test 1, 2, 4 and 8 workers separately.
+Use the same dataset, Spark settings and experiment ID.
 
-Performance displays the most recently updated experiment for each mode. Speedup
-and efficiency require a size-1 baseline and matching experiment ID, dataset ID,
-tasks, repetition count and recorded Spark settings. The dataset ID uses the input
-file paths, sizes and modification times. Use the same unchanged input across sizes.
-Older JSON files without comparison metadata can still be viewed as raw timings
-when no new experiment exists for that mode.
+Each task runs once for warm-up and three times for measurement.
+
+Results include execution time, speedup and efficiency.
+
+We tested two dataset sizes: 50 MB and 342 MB.
+All workers ran on one Azure VM with 4 vCPUs.
+
+Results are saved in `outputs/benchmarks/`.
